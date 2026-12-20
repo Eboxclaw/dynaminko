@@ -3,6 +3,7 @@ import { useCallback, useMemo } from "react";
 
 import { CHAINS, getChain } from "@/chains";
 import type { WalletSnapshot } from "@/lib/chain/blockscout";
+import { mergeWalletSnapshot } from "@/lib/chain/wallet-snapshot";
 import { idbGet, idbSet } from "@/lib/cache/idb";
 import {
   ingestTransfers,
@@ -61,20 +62,28 @@ export function usePortfolio() {
       if (!active) return null;
       const wallet = walletKey(active.chainId, active.address);
       const cacheKey = `snapshot:${wallet}`;
+      const cached = await idbGet<WalletSnapshot>(cacheKey).catch(() => null);
       try {
         // Incremental when the ledger has a fresh bookmark, full on first
         // contact and at least daily so the ledger self-heals.
         const since = await sinceBlockFor(wallet);
-        const fresh = await readInWorker(active.address, active.chainId, since);
+        const read = await readInWorker(active.address, active.chainId, since);
+        // A failed endpoint must not turn a previously populated field into
+        // zero/empty data. Successful empty reads still replace the cache.
+        const fresh = mergeWalletSnapshot(read, cached);
         void idbSet(cacheKey, fresh);
-        // File the transfers into the persistent ledger, then bookmark how
-        // far the read reached. The snapshot only carries the recent window;
-        // the ledger is the history.
+        // File successful legs into the ledger, but do not move the bookmark
+        // until both history endpoints completed; otherwise the next scan
+        // could permanently skip transfers from the failed endpoint.
         const filed = await ingestTransfers(wallet, fresh.transfers);
-        await recordSync(wallet, filed.maxBlock, since == null);
+        if (
+          fresh.readStatus.tokenTransfers === "ok" &&
+          fresh.readStatus.nativeTransfers === "ok"
+        ) {
+          await recordSync(wallet, filed.maxBlock, since == null);
+        }
         return fresh;
       } catch (err) {
-        const cached = await idbGet<WalletSnapshot>(cacheKey);
         if (cached) return cached;
         throw err;
       }
@@ -147,6 +156,7 @@ export function usePortfolio() {
     status: snapshotQuery.status,
     isFetching: snapshotQuery.isFetching,
     error: snapshotQuery.error as Error | null,
+    warnings: snapshot?.warnings ?? [],
     fetchedAt: snapshot?.fetchedAt ?? null,
     refresh,
   };
