@@ -43,6 +43,16 @@ export async function freshCachedQuotes(symbols: string[]): Promise<CachedQuotes
   return cached;
 }
 
+/** Read the rolling cache for just the requested symbols, regardless of age. */
+export async function readLatestQuotes(
+  symbols: string[],
+): Promise<CachedQuotes["quotes"]> {
+  const wanted = new Set(symbols.map((symbol) => symbol.toUpperCase()));
+  const latest =
+    (await idbGet<CachedQuotes["quotes"]>("quotes:latest")) ?? [];
+  return latest.filter((quote) => wanted.has(quote.symbol.toUpperCase()));
+}
+
 /**
  * The rolling, symbol-agnostic price map under a single key. The per-symbol
  * caches above are keyed by the exact requested set (and expire in 60s), so a
@@ -54,16 +64,6 @@ export async function freshCachedQuotes(symbols: string[]): Promise<CachedQuotes
  * against; without it those paths silently fell back to on-chain USD (which
  * is null for Ink-native tokens) and reported unpriced holdings.
  */
-/** Read the rolling cache for just the requested symbols, regardless of age. */
-export async function readLatestQuotes(
-  symbols: string[],
-): Promise<CachedQuotes["quotes"]> {
-  const wanted = new Set(symbols.map((symbol) => symbol.toUpperCase()));
-  const latest =
-    (await idbGet<CachedQuotes["quotes"]>("quotes:latest")) ?? [];
-  return latest.filter((quote) => wanted.has(quote.symbol.toUpperCase()));
-}
-
 export async function mergeLatestQuotes(
   incoming: { symbol: string; usd: number; change24h: number | null }[],
 ): Promise<void> {

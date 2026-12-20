@@ -2,7 +2,6 @@
 // A per-symbol IndexedDB fallback fills only missing live results, so one
 // provider's partial response cannot blank prices that were previously known.
 
-import { getChain } from "@/chains";
 import { ethCallMany, toBigInt, words } from "@/lib/venues/evm";
 
 import {
