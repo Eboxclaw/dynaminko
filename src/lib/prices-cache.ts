@@ -15,7 +15,8 @@ export type CachedQuotes = {
 };
 
 function cacheKey(symbols: string[]): string {
-  return `quotes:${symbols.sort().join(",")}`;
+  // Do not mutate the caller's symbol list; it is also used to build requests.
+  return `quotes:${[...symbols].sort().join(",")}`;
 }
 
 export async function readQuotesCache(symbols: string[]): Promise<CachedQuotes | null> {
@@ -40,6 +41,16 @@ export async function freshCachedQuotes(symbols: string[]): Promise<CachedQuotes
   if (!cached) return null;
   if (Date.now() - cached.cachedAt > CACHE_TTL) return null;
   return cached;
+}
+
+/** Read the rolling cache for just the requested symbols, regardless of age. */
+export async function readLatestQuotes(
+  symbols: string[],
+): Promise<CachedQuotes["quotes"]> {
+  const wanted = new Set(symbols.map((symbol) => symbol.toUpperCase()));
+  const latest =
+    (await idbGet<CachedQuotes["quotes"]>("quotes:latest")) ?? [];
+  return latest.filter((quote) => wanted.has(quote.symbol.toUpperCase()));
 }
 
 /**

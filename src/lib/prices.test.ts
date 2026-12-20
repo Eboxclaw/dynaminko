@@ -21,6 +21,13 @@ vi.mock("./prices-cache", () => ({
     const key = `quotes:${[...symbols].sort().join(",")}`;
     return (store.get(key) as object | undefined) ?? null;
   },
+  readLatestQuotes: async (symbols: string[]) => {
+    const wanted = new Set(symbols.map((symbol) => symbol.toUpperCase()));
+    const latest =
+      (store.get("quotes:latest") as { symbol: string; usd: number; change24h: number | null }[]) ??
+      [];
+    return latest.filter((quote) => wanted.has(quote.symbol.toUpperCase()));
+  },
   writeQuotesCache: async (symbols: string[], quotes: unknown) => {
     const key = `quotes:${[...symbols].sort().join(",")}`;
     store.set(key, { quotes, cachedAt: Date.now(), version: "hyperliquid" });
@@ -203,6 +210,47 @@ describe("fetchQuotes (multi-source)", () => {
     // gecko failed, HL prices stand (change24h null)
     expect(result.find((q) => q.symbol === "BTC")!.usd).toBe(68258);
     expect(result.find((q) => q.symbol === "HYPE")!.usd).toBe(34.5);
+  });
+
+
+  it("fills a missing live symbol from the rolling per-symbol cache", async () => {
+    store.set("quotes:latest", [
+      { symbol: "ETH", usd: 2100, change24h: 1.5 },
+    ]);
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ BTC: "68258" }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+      } as Response);
+
+    const result = await fetchQuotes(["BTC", "ETH"]);
+    expect(result.find((quote) => quote.symbol === "BTC")?.usd).toBe(68258);
+    expect(result.find((quote) => quote.symbol === "ETH")?.usd).toBe(2100);
+  });
+
+  it("does not treat a partial fresh query cache as a complete result", async () => {
+    store.set("quotes:BTC,ETH", {
+      quotes: [{ symbol: "BTC", usd: 68258, change24h: null }],
+      cachedAt: Date.now(),
+      version: "hyperliquid",
+    });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ETH: "2096" }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ethereum: { usd: 2097, usd_24h_change: 2 } }),
+      } as Response);
+
+    const result = await fetchQuotes(["BTC", "ETH"]);
+    expect(result.find((quote) => quote.symbol === "BTC")?.usd).toBe(68258);
+    expect(result.find((quote) => quote.symbol === "ETH")?.usd).toBe(2097);
   });
 
   it("serves the stale cache when every live source fails", async () => {

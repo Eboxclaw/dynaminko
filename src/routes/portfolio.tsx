@@ -51,7 +51,11 @@ function PortfolioPage() {
   const doc = useDoc();
   const hidden = doc.settings.hideBalances;
   const { status, refresh, isFetching } = usePortfolio();
-  const { reports, isFetching: venuesFetching } = useVenues();
+  const {
+    reports,
+    isFetching: venuesFetching,
+    refresh: refreshVenues,
+  } = useVenues();
   const { baskets, netWorth, trades } = useBaskets();
   const [sort, setSort] = useState<"basket" | "asset">("basket");
   const [openTrade, setOpenTrade] = useState<ActiveTrade | null>(null);
@@ -94,10 +98,13 @@ function PortfolioPage() {
       action={
         <button
           type="button"
-          onClick={refresh}
+          onClick={() => {
+            refresh();
+            refreshVenues();
+          }}
           className="doodle-pill px-3 py-1.5 text-soft text-ink-soft hover:bg-accent-soft"
         >
-          {isFetching ? "Reading…" : "Refresh"}
+          {isFetching || venuesFetching ? "Reading…" : "Refresh"}
         </button>
       }
     >
