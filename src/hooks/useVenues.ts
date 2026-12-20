@@ -105,5 +105,9 @@ export function useVenues() {
   const accounts = reports.flatMap((r) => r.accounts ?? []);
   const equity = accounts.reduce((sum, a) => sum + (a.equity ?? 0), 0);
 
-  return { reports, accounts, total, equity, actions, isFetching: query.isFetching };
+  const refresh = () => {
+    void query.refetch();
+  };
+
+  return { reports, accounts, total, equity, actions, isFetching: query.isFetching, refresh };
 }

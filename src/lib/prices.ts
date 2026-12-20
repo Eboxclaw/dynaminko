@@ -1,11 +1,6 @@
-// Real price data. Four free sources + stale cache fallback, no API keys:
-//   1. Hyperliquid allMids  -> 949 perp/spot assets (major + long-tail)
-//   2. CoinGecko simple     -> 18 well-known CoinGecko ids
-//   3. Explorer exchange    -> Blockscout exchange_rate for any ERC-20
-//   4. On-chain DEX pools   -> Inkyswap V2 + Velodrome Slipstream for tokens
-//      that no other source covers (INKO, KRAKMASK, etc.)
-// Plus IndexedDB fallback: when all sources fail we return stale data so the UI
-// never blanks.
+// Price resolution: Hyperliquid and CoinGecko first, then known Ink DEX pools.
+// A per-symbol IndexedDB fallback fills only missing live results, so one
+// provider's partial response cannot blank prices that were previously known.
 
 import { getChain } from "@/chains";
 import { ethCallMany, toBigInt, words } from "@/lib/venues/evm";
@@ -13,13 +8,14 @@ import { ethCallMany, toBigInt, words } from "@/lib/venues/evm";
 import {
   freshCachedQuotes,
   mergeLatestQuotes,
+  readLatestQuotes,
   staleCachedQuotes,
   writeQuotesCache,
 } from "./prices-cache";
 
 const GECKO = "https://api.coingecko.com/api/v3";
 const HL_INFO = "https://api.hyperliquid.xyz/info";
-const EXPLORER_CHAIN = 57073; // Ink mainnet
+const INK_CHAIN_ID = 57073; // Ink mainnet
 
 // ── On-chain token addresses (Ink mainnet) ─────────────────────────────────
 
@@ -212,54 +208,7 @@ export async function fetchGeckoQuotes(symbols: string[], signal?: AbortSignal):
     .filter((q): q is Quote => q !== null);
 }
 
-// ── Source 3: Ink explorer exchange-rate ──────────────────────────────────
-
-/**
- * Query the Blockscout API for exchange rates of tokens on Ink mainnet.
- * The explorer returns USD per token as a raw number; we treat it as the
- * token price. Only works for ERC-20 tokens the explorer knows.
- */
-async function fetchExplorerTokenMeta(
-  address: string,
-  signal?: AbortSignal,
-): Promise<{ usd: number | null } | null> {
-  const chain = getChain(EXPLORER_CHAIN);
-  if (!chain.explorerApi) return null;
-  // Blockscout token endpoint returns the exchange_rate for a single token
-  const res = await fetch(`${chain.explorerApi}/tokens/${address}`, {
-    headers: { accept: "application/json" },
-    signal,
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as {
-    exchange_rate?: string | null;
-  } | null;
-  if (!data) return null;
-  const rate = data.exchange_rate ? Number(data.exchange_rate) : null;
-  return { usd: rate != null && Number.isFinite(rate) ? rate : null };
-}
-
-/**
- * Try to fill any gaps for symbols that could be Ink-native tokens.
- * This is a best-effort lookup against the explorer; it is slow for many
- * symbols since there is no batch endpoint, so only called for symbols that
- * the other sources missed.
- *
- * In practice most Ink-native tokens are small and don't have explorer prices,
- * but this covers the ones that do.
- */
-export async function fetchExplorerQuotes(
-  symbols: string[],
-  _chainId = EXPLORER_CHAIN,
-  signal?: AbortSignal,
-): Promise<Quote[]> {
-  // The explorer does not offer a batch exchange-rate query, and most of the
-  // time Hyperliquid or CoinGecko already covered the symbols.  Return empty
-  // unless a future implementation adds per-token lookup logic here.
-  return [];
-}
-
-// ── Source 4: on-chain DEX pools ──────────────────────────────────────────
+// ── Source 3: on-chain DEX pools ──────────────────────────────────────────
 
 /**
  * Get the USD price of a known base token (WETH, USDT0, USDC) from whichever
@@ -337,7 +286,7 @@ function priceFromSlot0(slot0Hex: string, pool: DexPoolCL, baseUsd: number): num
 export async function fetchDexQuotes(
   symbols: string[],
   existing: Quote[],
-  chainId = EXPLORER_CHAIN,
+  chainId = INK_CHAIN_ID,
   signal?: AbortSignal,
 ): Promise<Quote[]> {
   const wanted = Array.from(new Set(symbols.map((s) => s.toUpperCase()))).filter(
@@ -402,7 +351,7 @@ function mergeUnique(left: Quote[], right: Quote[]): Quote[] {
 export async function fetchQuotes(symbols: string[], signal?: AbortSignal): Promise<Quote[]> {
   const raw = Array.from(new Set(symbols.map((s) => s.toUpperCase())));
 
-  // Normalize known aliases so all price sources look up the canonical symbol
+  // Normalize known aliases so all price sources look up the canonical symbol.
   const ALIAS_IN: Record<string, string> = {
     KBTC: "BTC",
     WBTC: "BTC",
@@ -413,60 +362,84 @@ export async function fetchQuotes(symbols: string[], signal?: AbortSignal): Prom
   const wanted = [...new Set(raw.map((s) => ALIAS_IN[s] ?? s))];
   if (wanted.length === 0) return [];
 
-  // Try fresh cache first — avoids a network call if we queried within 10 min
+  // A fresh cache entry can itself be partial (e.g. it was written when one
+  // provider was rate-limited). Keep its hits and fetch only unresolved symbols.
   const cached = await freshCachedQuotes(wanted);
-  if (cached) return cached.quotes;
+  const freshBySymbol = new Map((cached?.quotes ?? []).map((q) => [q.symbol.toUpperCase(), q]));
+  const missing = wanted.filter((symbol) => !freshBySymbol.has(symbol));
 
-  // 1. Hyperliquid allMids — covers 949 assets, most reliable free source
-  let results: Quote[] = [];
-  try {
-    results = await fetchHLQuotes(wanted, signal);
-  } catch {
-    // fall through to next source
-  }
+  let liveResults: Quote[] = [];
 
-  // 2. CoinGecko for symbols with known ids — its quotes carry 24h change,
-  //    so they override HL's change-less ones for the well-known set.
-  const geckoable = wanted.filter((s) => GECKO_IDS[s]);
-  if (geckoable.length > 0) {
+  if (missing.length > 0) {
+    // 1. Hyperliquid allMids.
     try {
-      const gecko = await fetchGeckoQuotes(geckoable, signal);
-      if (gecko.length > 0) {
-        const bySymbol = new Map(gecko.map((q) => [q.symbol, q]));
-        results = results.map((q) => bySymbol.get(q.symbol) ?? q);
-        mergeUnique(results, gecko);
+      liveResults = await fetchHLQuotes(missing, signal);
+    } catch {
+      // Continue with the next source; stale prices are merged below.
+    }
+
+    // 2. CoinGecko fills gaps and overrides HL when it has 24h change data.
+    const geckoable = missing.filter((symbol) => GECKO_IDS[symbol]);
+    if (geckoable.length > 0) {
+      try {
+        const gecko = await fetchGeckoQuotes(geckoable, signal);
+        if (gecko.length > 0) {
+          const bySymbol = new Map(gecko.map((q) => [q.symbol, q]));
+          liveResults = liveResults.map((q) => bySymbol.get(q.symbol) ?? q);
+          mergeUnique(liveResults, gecko);
+        }
+      } catch {
+        // Continue to on-chain pools and cached per-symbol prices.
       }
-    } catch {
-      // fall through to next source
+    }
+
+    // 3. Known Ink DEX pools. Cached/live base-token prices can anchor a pool.
+    const resolved = mergeUnique([...freshBySymbol.values()], liveResults);
+    const stillMissing = missing.filter(
+      (symbol) => !resolved.some((quote) => quote.symbol.toUpperCase() === symbol),
+    );
+    if (stillMissing.length > 0) {
+      try {
+        const dex = await fetchDexQuotes(stillMissing, resolved, INK_CHAIN_ID, signal);
+        mergeUnique(liveResults, dex);
+      } catch {
+        // DEX reads are best-effort; per-symbol stale fallback follows.
+      }
     }
   }
 
-  const stillMissing = wanted.filter((s) => !results.some((q) => q.symbol === s));
+  // Persist only fresh cache hits and newly fetched live quotes. Never refresh
+  // a stale quote's TTL simply because it was used as a fallback.
+  const persistable = mergeUnique([...freshBySymbol.values()], liveResults);
+  if (liveResults.length > 0) {
+    void writeQuotesCache(wanted, persistable, "hyperliquid").catch(() => undefined);
+    void mergeLatestQuotes(liveResults).catch(() => undefined);
+  }
 
-  // 3. Explorer exchange rates
-  if (stillMissing.length > 0) {
-    try {
-      const explorer = await fetchExplorerQuotes(stillMissing, EXPLORER_CHAIN, signal);
-      mergeUnique(results, explorer);
-    } catch {
-      // fall through
+  const results = [...persistable];
+  const unresolved = wanted.filter(
+    (symbol) => !results.some((quote) => quote.symbol.toUpperCase() === symbol),
+  );
+  if (unresolved.length > 0) {
+    const [requestCache, latestCache] = await Promise.all([
+      staleCachedQuotes(wanted),
+      readLatestQuotes(unresolved),
+    ]);
+    const staleBySymbol = new Map(
+      (requestCache?.quotes ?? []).map((quote) => [quote.symbol.toUpperCase(), quote]),
+    );
+    // The rolling cache is updated on every successful source read, so prefer
+    // it over the older exact-query cache when both contain the same symbol.
+    for (const quote of latestCache) {
+      staleBySymbol.set(quote.symbol.toUpperCase(), quote);
+    }
+    for (const symbol of unresolved) {
+      const stale = staleBySymbol.get(symbol);
+      if (stale) results.push(stale);
     }
   }
 
-  const stillMissing2 = stillMissing.filter((s) => !results.some((q) => q.symbol === s));
-
-  // 4. On-chain DEX pools — for Ink-native tokens not on HL or CG
-  if (stillMissing2.length > 0) {
-    try {
-      const dex = await fetchDexQuotes(stillMissing2, results, EXPLORER_CHAIN, signal);
-      mergeUnique(results, dex);
-    } catch {
-      // fall through
-    }
-  }
-
-  // Inflate aliases back: if caller asked for KBTC but we queried BTC,
-  // copy the BTC quote to KBTC in the result.
+  // Inflate aliases back to the exact symbols requested by the caller.
   const ALIAS_OUT: Record<string, string> = {
     KBTC: "BTC",
     WBTC: "BTC",
@@ -474,24 +447,14 @@ export async function fetchQuotes(symbols: string[], signal?: AbortSignal): Prom
     WETH: "ETH",
     "USDC.E": "USDC",
   };
-  const notQuoted = raw.filter((s) => !results.some((q) => q.symbol === s));
-  for (const sym of notQuoted) {
-    const target = ALIAS_OUT[sym];
+  const notQuoted = raw.filter(
+    (symbol) => !results.some((quote) => quote.symbol.toUpperCase() === symbol),
+  );
+  for (const symbol of notQuoted) {
+    const target = ALIAS_OUT[symbol];
     if (!target) continue;
-    const q = results.find((x) => x.symbol === target);
-    if (q) results.push({ symbol: sym, usd: q.usd, change24h: q.change24h });
-  }
-
-  // Write to cache if we got anything
-  if (results.length > 0) {
-    void writeQuotesCache(wanted, results, "hyperliquid");
-    // Also roll every resolved quote into the symbol-agnostic `quotes:latest`
-    // map the agent read path prices against — see mergeLatestQuotes.
-    void mergeLatestQuotes(results);
-  } else {
-    // All sources failed — return stale cache if available
-    const stale = await staleCachedQuotes(wanted);
-    if (stale) return stale.quotes;
+    const quote = results.find((item) => item.symbol.toUpperCase() === target);
+    if (quote) results.push({ symbol, usd: quote.usd, change24h: quote.change24h });
   }
 
   return results;

@@ -43,7 +43,7 @@ function Dashboard() {
   const { wallets } = useActiveWallet();
   const { portfolio, isFetching, fetchedAt, refresh } = usePortfolio();
   const { baskets, netWorth } = useBaskets();
-  const { reports } = useVenues();
+  const { reports, isFetching: venuesFetching, refresh: refreshVenues } = useVenues();
   const { inbox } = useAgent();
   const [composing, setComposing] = useState(false);
   const hidden = doc.settings.hideBalances;
@@ -86,11 +86,16 @@ function Dashboard() {
       action={
         <button
           type="button"
-          onClick={refresh}
+          onClick={() => {
+            refresh();
+            refreshVenues();
+          }}
           aria-label="Refresh"
           className="doodle-pill grid h-8 w-8 place-items-center text-ink-faint hover:border-ink hover:text-ink"
         >
-          <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} />
+          <RefreshCw
+            className={cn("h-3.5 w-3.5", (isFetching || venuesFetching) && "animate-spin")}
+          />
         </button>
       }
     >
