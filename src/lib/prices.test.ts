@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { fetchHLQuotes, fetchGeckoQuotes, fetchQuotes } from "./prices";
+import { track } from "@/lib/stats/client";
+
+vi.mock("@/lib/stats/client", () => ({ track: vi.fn() }));
 
 // The real cache sits on IndexedDB, which does not exist under the node test
 // environment. Swap it for an in-memory map with the same TTL semantics.
@@ -212,6 +215,23 @@ describe("fetchQuotes (multi-source)", () => {
     expect(result.find((q) => q.symbol === "HYPE")!.usd).toBe(34.5);
   });
 
+
+  it("records provider HTTP failures without stopping the cache fallback", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+      } as Response);
+
+    const result = await fetchQuotes(["BTC"]);
+    expect(result).toEqual([]);
+    expect(track).toHaveBeenCalledWith("price_read_hyperliquid_http_429");
+    expect(track).toHaveBeenCalledWith("price_read_coingecko_http_503");
+  });
 
   it("fills a missing live symbol from the rolling per-symbol cache", async () => {
     store.set("quotes:latest", [

@@ -13,7 +13,10 @@ export const STATS_EVENTS = [
   "attestation_signed",
 ] as const;
 
-export type StatsEvent = (typeof STATS_EVENTS)[number] | `venue_read_${string}`;
+export type StatsEvent =
+  | (typeof STATS_EVENTS)[number]
+  | `venue_read_${string}`
+  | `price_read_${string}`;
 
 const ENDPOINT = "/api/stats";
 const FLUSH_MS = 1_500;
@@ -24,7 +27,11 @@ let queue: string[] = [];
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 function isStatsEvent(value: string): value is StatsEvent {
-  return (STATS_EVENTS as readonly string[]).includes(value) || value.startsWith("venue_read_");
+  return (
+    (STATS_EVENTS as readonly string[]).includes(value) ||
+    value.startsWith("venue_read_") ||
+    value.startsWith("price_read_")
+  );
 }
 
 async function probe(): Promise<boolean> {

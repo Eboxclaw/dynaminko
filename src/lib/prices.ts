@@ -3,6 +3,7 @@
 // provider's partial response cannot blank prices that were previously known.
 
 import { ethCallMany, toBigInt, words } from "@/lib/venues/evm";
+import { track, type StatsEvent } from "@/lib/stats/client";
 
 import {
   freshCachedQuotes,
@@ -336,6 +337,34 @@ export async function fetchDexQuotes(
 
 // ── Combined fetch ─────────────────────────────────────────────────────────
 
+type PriceProvider = "hyperliquid" | "coingecko" | "ink_dex";
+
+/**
+ * Emit aggregate-only provider telemetry. Event names never include wallet
+ * addresses, token symbols, URLs, response bodies or user query contents.
+ */
+function recordPriceProvider(
+  provider: PriceProvider,
+  startedAt: number,
+  returned: number,
+  error?: unknown,
+): void {
+  const elapsed = Date.now() - startedAt;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const statusCode = message.match(/(?:->|→)\s*(\d{3})\b/)?.[1];
+  const outcome = error
+    ? statusCode
+      ? `http_${statusCode}`
+      : "network_error"
+    : returned > 0
+      ? "ok"
+      : "empty";
+  const latency = elapsed >= 5_000 ? "slow" : "normal";
+
+  track(`price_read_${provider}_${outcome}` as StatsEvent);
+  track(`price_read_${provider}_${latency}` as StatsEvent);
+}
+
 function mergeUnique(left: Quote[], right: Quote[]): Quote[] {
   const seen = new Set(left.map((q) => q.symbol));
   for (const q of right) {
@@ -371,23 +400,29 @@ export async function fetchQuotes(symbols: string[], signal?: AbortSignal): Prom
 
   if (missing.length > 0) {
     // 1. Hyperliquid allMids.
+    const hyperliquidStartedAt = Date.now();
     try {
       liveResults = await fetchHLQuotes(missing, signal);
-    } catch {
+      recordPriceProvider("hyperliquid", hyperliquidStartedAt, liveResults.length);
+    } catch (error) {
+      recordPriceProvider("hyperliquid", hyperliquidStartedAt, 0, error);
       // Continue with the next source; stale prices are merged below.
     }
 
     // 2. CoinGecko fills gaps and overrides HL when it has 24h change data.
     const geckoable = missing.filter((symbol) => GECKO_IDS[symbol]);
     if (geckoable.length > 0) {
+      const coingeckoStartedAt = Date.now();
       try {
         const gecko = await fetchGeckoQuotes(geckoable, signal);
+        recordPriceProvider("coingecko", coingeckoStartedAt, gecko.length);
         if (gecko.length > 0) {
           const bySymbol = new Map(gecko.map((q) => [q.symbol, q]));
           liveResults = liveResults.map((q) => bySymbol.get(q.symbol) ?? q);
           mergeUnique(liveResults, gecko);
         }
-      } catch {
+      } catch (error) {
+        recordPriceProvider("coingecko", coingeckoStartedAt, 0, error);
         // Continue to on-chain pools and cached per-symbol prices.
       }
     }
@@ -398,10 +433,13 @@ export async function fetchQuotes(symbols: string[], signal?: AbortSignal): Prom
       (symbol) => !resolved.some((quote) => quote.symbol.toUpperCase() === symbol),
     );
     if (stillMissing.length > 0) {
+      const dexStartedAt = Date.now();
       try {
         const dex = await fetchDexQuotes(stillMissing, resolved, INK_CHAIN_ID, signal);
+        recordPriceProvider("ink_dex", dexStartedAt, dex.length);
         mergeUnique(liveResults, dex);
-      } catch {
+      } catch (error) {
+        recordPriceProvider("ink_dex", dexStartedAt, 0, error);
         // DEX reads are best-effort; per-symbol stale fallback follows.
       }
     }
