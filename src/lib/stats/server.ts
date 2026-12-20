@@ -46,7 +46,11 @@ async function pipeline(commands: string[][]): Promise<unknown[] | null> {
 
 function accepted(name: string): boolean {
   if (!NAME_RE.test(name)) return false;
-  return (STATS_EVENTS as readonly string[]).includes(name) || name.startsWith("venue_read_");
+  return (
+    (STATS_EVENTS as readonly string[]).includes(name) ||
+    name.startsWith("venue_read_") ||
+    name.startsWith("price_read_")
+  );
 }
 
 export async function statsEndpoint(request: Request): Promise<Response> {
