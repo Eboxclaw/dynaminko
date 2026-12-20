@@ -28,6 +28,15 @@ export type ChainTransfer = {
   blockNumber: number | null;
 };
 
+export type WalletReadState = "ok" | "error";
+
+export type WalletReadStatus = {
+  native: WalletReadState;
+  tokens: WalletReadState;
+  tokenTransfers: WalletReadState;
+  nativeTransfers: WalletReadState;
+};
+
 export type WalletSnapshot = {
   walletId: string;
   address: string;
@@ -36,7 +45,9 @@ export type WalletSnapshot = {
   tokens: TokenBalance[];
   transfers: ChainTransfer[];
   fetchedAt: number;
-  /** non-fatal problems (one leg failed, cached rest still usable) */
+  /** Per-source state distinguishes a successful empty result from a failed read. */
+  readStatus: WalletReadStatus;
+  /** Non-fatal problems. Failed legs may be backed by the last cached value. */
   warnings: string[];
 };
 
@@ -238,10 +249,14 @@ export async function readWallet(
     fetchTokenTransfers(chain, address, sinceBlock, signal),
     fetchNativeTransfers(chain, address, signal),
   ]);
-  const warnings: string[] = [];
-  for (const r of [native, tokens, transfers, natTransfers]) {
-    if (r.status === "rejected") warnings.push(String((r.reason as Error)?.message ?? r.reason));
-  }
+  const errorMessage = (reason: unknown) =>
+    reason instanceof Error ? reason.message : String(reason);
+  const warnings = [
+    ...(native.status === "rejected" ? [`native balance: ${errorMessage(native.reason)}`] : []),
+    ...(tokens.status === "rejected" ? [`token balances: ${errorMessage(tokens.reason)}`] : []),
+    ...(transfers.status === "rejected" ? [`token transfers: ${errorMessage(transfers.reason)}`] : []),
+    ...(natTransfers.status === "rejected" ? [`native transfers: ${errorMessage(natTransfers.reason)}`] : []),
+  ];
   const history = [
     ...(transfers.status === "fulfilled" ? transfers.value : []),
     ...(natTransfers.status === "fulfilled" ? natTransfers.value : []),
@@ -258,13 +273,19 @@ export async function readWallet(
             address: "native",
             symbol: chain.currency.symbol,
             name: chain.currency.name,
-            decimals: 18,
+            decimals: chain.currency.decimals,
             amount: 0,
             usd: null,
           },
     tokens: tokens.status === "fulfilled" ? tokens.value : [],
     transfers: history,
     fetchedAt: Date.now(),
+    readStatus: {
+      native: native.status === "fulfilled" ? "ok" : "error",
+      tokens: tokens.status === "fulfilled" ? "ok" : "error",
+      tokenTransfers: transfers.status === "fulfilled" ? "ok" : "error",
+      nativeTransfers: natTransfers.status === "fulfilled" ? "ok" : "error",
+    },
     warnings,
   };
 }
